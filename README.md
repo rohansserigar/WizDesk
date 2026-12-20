@@ -225,39 +225,81 @@ During development, Vite forwards `/api` requests to the Express backend.
 
 ## Screenshots
 
-### Home Page
+### 1. Home Page
+
+The WizDesk landing page introduces the application and its features.
 
 ![WizDesk home page](screenshots/home.png)
 
-### Leader Dashboard
+### 2. Leader Registration
 
-![WizDesk leader dashboard](screenshots/leader-dashboard.png)
+A leader registers and creates a team.
 
-### Member Dashboard
+![Leader registration page](screenshots/registration-page-leader.png)
 
-![WizDesk member dashboard](screenshots/member-dashboard.png)
+### 3. Register with Google
 
-### Task Creation and AI Suggestions
+Users can register using their Google account.
 
-![Task creation and AI suggestions](screenshots/ai-task-assignment.png)
+![Register with Google](screenshots/register-with-google.png)
 
-### Notifications
+### 4. Team Code Generation
 
-![WizDesk notifications](screenshots/notifications.png)
+WizDesk generates a team code that members can use to request access.
 
----
+![Team code generation](screenshots/code-generation.png)
 
-## Future Improvements
+### 5. Member Approval Pending
 
-- Improve automated test coverage.
-- Add more detailed workload and task-planning information.
-- Improve accessibility and mobile usability.
-- Add deployment monitoring and error reporting.
+A member waits for the leader to approve their request.
 
----
+![Member approval pending](screenshots/MEMBER-APPROVE-PENDING.png)
 
-## Author
+### 6. Approve Members
 
-**Rohan S Serigar**
+The team leader reviews and approves member requests.
 
-GitHub: [rohansserigar](https://github.com/rohansserigar)
+![Approve team member](screenshots/approve-member.png)
+
+### 7. Leader Dashboard
+
+The leader dashboard provides an overview of the team and its work.
+
+![Leader dashboard](screenshots/leader-dashboard.png)
+
+### 8. Manage Member Roles and Skills
+
+The leader can update a team member's role and skills.
+
+![Edit member role and skills](screenshots/edit-member.png)
+
+### 9. Performance Dashboard
+
+The performance dashboard helps the leader monitor team progress.
+
+![Performance dashboard](screenshots/performance.png)
+
+### 10. Suggest with AI
+
+The leader can request AI-assisted member suggestions for a subtask.
+
+![Suggest a member with AI](screenshots/suggest-with-ai.png)
+
+### 11. AI Recommendation
+
+WizDesk displays the suggested member and the reason for the suggestion.
+The leader reviews the recommendation before assigning the work.
+
+![AI assignment recommendation](screenshots/ai-response.png)
+
+### 12. Take a Task
+
+A member can view and take available work.
+
+![Member taking a task](screenshots/take-task.png)
+
+### 13. Complete a Task
+
+A member updates the progress of assigned work.
+
+![Member completing a task](screenshots/complete-task.png)
