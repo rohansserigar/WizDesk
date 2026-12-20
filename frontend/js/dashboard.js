@@ -33,8 +33,9 @@ function initializeDashboard() {
 
 function setupEventListeners() {
     // Logout
-    document.getElementById('logoutBtn').addEventListener('click', () => {
+    document.getElementById('logoutBtn').addEventListener('click', async () => {
         localStorage.removeItem('user');
+        await fetch('/api/planning/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
         window.location.href = 'index.html';
     });
 

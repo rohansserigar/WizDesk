@@ -374,7 +374,7 @@
             showModal('logoutModal');
         }
 
-        function performLogout() {
+        async function performLogout() {
             // Clear auto-refresh intervals
             if (refreshInterval) {
                 clearInterval(refreshInterval);
@@ -382,6 +382,7 @@
             
             // Remove user data from localStorage
             localStorage.removeItem('user');
+            await fetch('/api/planning/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
             
             // Show logout success message (optional)
             showMessage('You have been logged out successfully', 'success');

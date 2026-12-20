@@ -676,8 +676,9 @@
             });
 
             // Logout
-            document.getElementById('logoutBtn').addEventListener('click', function() {
+            document.getElementById('logoutBtn').addEventListener('click', async function() {
                 localStorage.removeItem('user');
+                await fetch('/api/planning/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
                 window.location.href = 'index.html';
             });
         }

@@ -1,19 +1,19 @@
 // routes/auth.js
 const express = require('express');
 const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
 const { pool } = require('../db');
+const { publicUser, loginResponse, generateTeamCode } = require('../services/accounts');
+const { label, skills, PlanningInputError } = require('../services/planning-fields');
+const { requireSession, requireLeader, teamParam } = require('../middleware/session');
 const router = express.Router();
 
-// Generate team code
-const generateTeamCode = () => {
-  return Math.random().toString(36).substring(2, 8).toUpperCase();
-};
+router.use('/google', require('./google-auth'));
 
 // Register as Team Leader
 router.post('/register-leader', async (req, res) => {
   try {
     const { email, password, name, teamName } = req.body;
+    const category = label(req.body.category) || 'Other';
     
     // Check if user already exists
     const userExists = await pool.query(
@@ -44,8 +44,8 @@ router.post('/register-leader', async (req, res) => {
 
       // Create team
       await client.query(
-        'INSERT INTO teams (team_code, team_name, leader_id) VALUES ($1, $2, $3)',
-        [teamCode, teamName, userResult.rows[0].id]
+        'INSERT INTO teams (team_code, team_name, leader_id, category) VALUES ($1, $2, $3, $4)',
+        [teamCode, teamName, userResult.rows[0].id, category]
       );
 
       await client.query('COMMIT');
@@ -53,7 +53,7 @@ router.post('/register-leader', async (req, res) => {
       res.json({ 
         message: 'Registration successful', 
         teamCode: teamCode,
-        user: userResult.rows[0]
+        user: publicUser(userResult.rows[0])
       });
     } catch (error) {
       await client.query('ROLLBACK');
@@ -62,6 +62,7 @@ router.post('/register-leader', async (req, res) => {
       client.release();
     }
   } catch (error) {
+    if (error instanceof PlanningInputError) return res.status(400).json({ error: error.message });
     console.error('Registration error:', error);
     res.status(500).json({ error: 'Internal server error' });
   }
@@ -71,6 +72,8 @@ router.post('/register-leader', async (req, res) => {
 router.post('/register-member', async (req, res) => {
   try {
     const { email, password, name, teamCode } = req.body;
+    const preferredRole = label(req.body.preferredRole);
+    const memberSkills = skills(req.body.skills);
     
     // Check if team exists
     const teamExists = await pool.query(
@@ -97,8 +100,8 @@ router.post('/register-member', async (req, res) => {
 
     // Create user with pending status
     const userResult = await pool.query(
-      'INSERT INTO users (email, password, name, role, team_code, status) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, email, name, role, team_code, status',
-      [email, hashedPassword, name, 'member', teamCode, 'pending']
+      'INSERT INTO users (email, password, name, role, team_code, status, preferred_role, skills) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, email, name, role, team_code, status',
+      [email, hashedPassword, name, 'member', teamCode, 'pending', preferredRole, memberSkills]
     );
 
     res.json({ 
@@ -106,6 +109,7 @@ router.post('/register-member', async (req, res) => {
       user: userResult.rows[0]
     });
   } catch (error) {
+    if (error instanceof PlanningInputError) return res.status(400).json({ error: error.message });
     console.error('Registration error:', error);
     res.status(500).json({ error: 'Internal server error' });
   }
@@ -129,7 +133,8 @@ router.post('/login', async (req, res) => {
     const user = userResult.rows[0];
 
     // Check password
-    const validPassword = await bcrypt.compare(password, user.password);
+    const validPassword = typeof password === 'string' && user.password &&
+      await bcrypt.compare(password, user.password);
     if (!validPassword) {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
@@ -147,21 +152,7 @@ router.post('/login', async (req, res) => {
       }
     }
 
-    // Remove password from user object
-    const { password: _, ...userWithoutPassword } = user;
-
-    // Generate JWT token
-    const token = jwt.sign(
-      { userId: user.id, email: user.email, role: user.role },
-      process.env.JWT_SECRET,
-      { expiresIn: '24h' }
-    );
-
-    res.json({
-      message: 'Login successful',
-      user: userWithoutPassword,
-      token
-    });
+    res.json(loginResponse(user, req, res));
 
   } catch (error) {
     console.error('Login error:', error);
@@ -239,7 +230,10 @@ router.post('/check-member-status', async (req, res) => {
 });
 
 // Get team members (ONLY approved members - EXCLUDE LEADERS)
-router.get('/team/:teamCode/all-members', async (req, res) => {
+router.use('/team', requireSession);
+router.param('teamCode', teamParam);
+
+router.get('/team/:teamCode/all-members', requireLeader, async (req, res) => {
   try {
     const { teamCode } = req.params;
 
@@ -261,7 +255,7 @@ router.get('/team/:teamCode/all-members', async (req, res) => {
 });
 
 // Get pending approval requests for a team (ONLY pending members - EXCLUDE LEADERS)
-router.get('/team/:teamCode/pending-requests', async (req, res) => {
+router.get('/team/:teamCode/pending-requests', requireLeader, async (req, res) => {
   try {
     const { teamCode } = req.params;
 
@@ -281,7 +275,7 @@ router.get('/team/:teamCode/pending-requests', async (req, res) => {
 });
 
 // Get rejected members for a team (ONLY rejected members - EXCLUDE LEADERS)
-router.get('/team/:teamCode/rejected-members', async (req, res) => {
+router.get('/team/:teamCode/rejected-members', requireLeader, async (req, res) => {
   try {
     const { teamCode } = req.params;
 
@@ -301,9 +295,11 @@ router.get('/team/:teamCode/rejected-members', async (req, res) => {
 });
 
 // Approve a member
-router.post('/approve-member', async (req, res) => {
+router.post('/approve-member', requireSession, requireLeader, async (req, res) => {
   try {
-    const { userId, teamCode, approvedBy } = req.body;
+    const { userId, teamCode } = req.body;
+    const approvedBy = req.account.id;
+    if (teamCode !== req.account.team_code) return res.status(403).json({ error: 'This team is outside your account.' });
 
     if (!userId || !teamCode || !approvedBy) {
       return res.status(400).json({ error: 'Missing required fields' });
@@ -328,7 +324,7 @@ router.post('/approve-member', async (req, res) => {
 
       res.json({ 
         message: 'Member approved successfully', 
-        user: result.rows[0] 
+        user: publicUser(result.rows[0])
       });
     } catch (error) {
       await client.query('ROLLBACK');
@@ -343,9 +339,11 @@ router.post('/approve-member', async (req, res) => {
 });
 
 // Reject a member
-router.post('/reject-member', async (req, res) => {
+router.post('/reject-member', requireSession, requireLeader, async (req, res) => {
   try {
-    const { userId, teamCode, rejectedBy } = req.body;
+    const { userId, teamCode } = req.body;
+    const rejectedBy = req.account.id;
+    if (teamCode !== req.account.team_code) return res.status(403).json({ error: 'This team is outside your account.' });
 
     if (!userId || !teamCode || !rejectedBy) {
       return res.status(400).json({ error: 'Missing required fields' });
@@ -370,7 +368,7 @@ router.post('/reject-member', async (req, res) => {
 
       res.json({ 
         message: 'Member request rejected', 
-        user: result.rows[0] 
+        user: publicUser(result.rows[0])
       });
     } catch (error) {
       await client.query('ROLLBACK');
@@ -385,9 +383,11 @@ router.post('/reject-member', async (req, res) => {
 });
 
 // Approve a previously rejected member
-router.post('/approve-rejected-member', async (req, res) => {
+router.post('/approve-rejected-member', requireSession, requireLeader, async (req, res) => {
   try {
-    const { userId, teamCode, approvedBy } = req.body;
+    const { userId, teamCode } = req.body;
+    const approvedBy = req.account.id;
+    if (teamCode !== req.account.team_code) return res.status(403).json({ error: 'This team is outside your account.' });
 
     if (!userId || !teamCode || !approvedBy) {
       return res.status(400).json({ error: 'Missing required fields' });
@@ -412,7 +412,7 @@ router.post('/approve-rejected-member', async (req, res) => {
 
       res.json({ 
         message: 'Member approved successfully', 
-        user: result.rows[0] 
+        user: publicUser(result.rows[0])
       });
     } catch (error) {
       await client.query('ROLLBACK');
@@ -427,13 +427,13 @@ router.post('/approve-rejected-member', async (req, res) => {
 });
 
 // Delete rejected member permanently
-router.delete('/delete-rejected-member/:userId', async (req, res) => {
+router.delete('/delete-rejected-member/:userId', requireSession, requireLeader, async (req, res) => {
   try {
     const { userId } = req.params;
 
     const result = await pool.query(
-      'DELETE FROM users WHERE id = $1 AND status = $2 AND role = $3 RETURNING *',
-      [userId, 'rejected', 'member']
+      'DELETE FROM users WHERE id = $1 AND status = $2 AND role = $3 AND team_code = $4 RETURNING *',
+      [userId, 'rejected', 'member', req.account.team_code]
     );
 
     if (result.rows.length === 0) {
@@ -442,7 +442,7 @@ router.delete('/delete-rejected-member/:userId', async (req, res) => {
 
     res.json({ 
       message: 'Rejected member deleted permanently', 
-      user: result.rows[0] 
+      user: publicUser(result.rows[0])
     });
   } catch (error) {
     console.error('Delete rejected member error:', error);
@@ -451,10 +451,10 @@ router.delete('/delete-rejected-member/:userId', async (req, res) => {
 });
 
 // Delete team member (leader only)
-router.delete('/team/:teamCode/member/:memberId', async (req, res) => {
+router.delete('/team/:teamCode/member/:memberId', requireLeader, async (req, res) => {
   try {
     const { teamCode, memberId } = req.params;
-    const { leaderId } = req.body;
+    const leaderId = req.account.id;
 
     if (!leaderId) {
       return res.status(400).json({ error: 'Leader ID is required' });
@@ -491,8 +491,11 @@ router.delete('/team/:teamCode/member/:memberId', async (req, res) => {
 
       // Remove member from assigned subtasks
       await client.query(
-        'UPDATE subtasks SET assigned_to = NULL, status = $1 WHERE assigned_to = $2',
-        ['available', memberId]
+        `UPDATE subtasks SET assigned_to = NULL,
+           status = CASE WHEN status = 'completed' THEN status ELSE 'available' END,
+           progress = CASE WHEN status = 'completed' THEN progress ELSE 'not_started' END
+         WHERE assigned_to = $1`,
+        [memberId]
       );
 
       // Delete member

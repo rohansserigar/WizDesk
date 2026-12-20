@@ -1,7 +1,39 @@
 // backend/routes/tasks.js
 const express = require('express');
 const { pool } = require('../db');
+const { label, skills, PlanningInputError } = require('../services/planning-fields');
+const { requireSession, requireLeader, teamParam, validId } = require('../middleware/session');
+
+async function requireApprovedAssignee(client, id, teamCode) {
+  if (id == null) return;
+  const number = Number(id);
+  if (!Number.isSafeInteger(number) || number < 1 || number > 2147483647) {
+    throw new PlanningInputError('Choose an approved team member.');
+  }
+  const { rows } = await client.query(
+    "SELECT id FROM users WHERE id = $1 AND team_code = $2 AND role = 'member' AND status = 'approved' FOR SHARE",
+    [number, teamCode]
+  );
+  if (!rows.length) throw new PlanningInputError('The selected member is no longer approved for this team.');
+}
 const router = express.Router();
+router.use(requireSession);
+router.param('teamCode', teamParam);
+
+function scopedId(table, query) {
+  router.param(table, async (req, res, next, id) => {
+    if (!validId(id)) return res.status(404).json({ error: 'Work item not found.' });
+    try {
+      const { rows } = await pool.query(query, [id, req.account.team_code]);
+      if (!rows.length) return res.status(404).json({ error: 'Work item not found.' });
+      next();
+    } catch {
+      res.status(500).json({ error: 'Could not check work item access.' });
+    }
+  });
+}
+scopedId('taskId', 'SELECT 1 FROM tasks WHERE id = $1 AND team_code = $2');
+scopedId('subtaskId', 'SELECT 1 FROM subtasks s JOIN tasks t ON t.id = s.task_id WHERE s.id = $1 AND t.team_code = $2');
 
 // Helper function to get subtasks for multiple tasks efficiently
 async function getSubtasksForTasks(taskIds) {
@@ -29,75 +61,62 @@ async function getSubtasksForTasks(taskIds) {
 }
 
 // Helper function to get subtasks for a single task
-async function getSubtasksForTask(taskId) {
-  const client = await pool.connect();
-  try {
-    const subtasksResult = await client.query(
-      `SELECT s.*, u.name as assigned_to_name, u.email as assigned_to_email
-       FROM subtasks s 
-       LEFT JOIN users u ON s.assigned_to = u.id 
-       WHERE s.task_id = $1 
-       ORDER BY s.created_at`,
-      [taskId]
-    );
-    return subtasksResult.rows;
-  } finally {
-    client.release();
-  }
+async function getSubtasksForTask(taskId, client) {
+  const subtasksResult = await client.query(
+    `SELECT s.*, u.name as assigned_to_name, u.email as assigned_to_email
+     FROM subtasks s
+     LEFT JOIN users u ON s.assigned_to = u.id
+     WHERE s.task_id = $1
+     ORDER BY s.created_at`,
+    [taskId]
+  );
+  return subtasksResult.rows;
 }
 
 // Helper function to get task with subtasks
-async function getTaskWithSubtasks(taskId) {
-  const client = await pool.connect();
-  try {
-    const taskResult = await client.query(
-      `SELECT t.*, u.name as created_by_name
-       FROM tasks t
-       LEFT JOIN users u ON t.created_by = u.id
-       WHERE t.id = $1`,
-      [taskId]
-    );
+async function getTaskWithSubtasks(taskId, client = pool) {
+  const taskResult = await client.query(
+    `SELECT t.*, u.name as created_by_name
+     FROM tasks t
+     LEFT JOIN users u ON t.created_by = u.id
+     WHERE t.id = $1`,
+    [taskId]
+  );
 
-    if (taskResult.rows.length === 0) {
-      return null;
-    }
-
-    const task = taskResult.rows[0];
-    task.subtasks = await getSubtasksForTask(taskId);
-    return task;
-  } finally {
-    client.release();
+  if (taskResult.rows.length === 0) {
+    return null;
   }
+
+  const task = taskResult.rows[0];
+  task.subtasks = await getSubtasksForTask(taskId, client);
+  return task;
 }
 
 // Helper function to get subtask with details
-async function getSubtaskWithDetails(subtaskId) {
-  const client = await pool.connect();
-  try {
-    const result = await client.query(
-      `SELECT s.*, u.name as assigned_to_name, u.email as assigned_to_email,
-              t.title as task_title, t.description as task_description,
-              t.team_code, t.created_by
-       FROM subtasks s
-       LEFT JOIN users u ON s.assigned_to = u.id
-       JOIN tasks t ON s.task_id = t.id
-       WHERE s.id = $1`,
-      [subtaskId]
-    );
-    
-    return result.rows[0];
-  } finally {
-    client.release();
-  }
+async function getSubtaskWithDetails(subtaskId, client) {
+  const result = await client.query(
+    `SELECT s.*, u.name as assigned_to_name, u.email as assigned_to_email,
+            t.title as task_title, t.description as task_description,
+            t.team_code, t.created_by
+     FROM subtasks s
+     LEFT JOIN users u ON s.assigned_to = u.id
+     JOIN tasks t ON s.task_id = t.id
+     WHERE s.id = $1`,
+    [subtaskId]
+  );
+
+  return result.rows[0];
 }
 
 // ===== CREATE TASK WITH SUBTASKS =====
-router.post('/create', async (req, res) => {
+router.post('/create', requireLeader, async (req, res) => {
   let client;
   try {
-    const { title, description, teamCode, createdBy, subtasks, assignSpecific } = req.body;
+    const { title, description, teamCode, subtasks, assignSpecific } = req.body;
+    const createdBy = req.account.id;
+    if (teamCode !== req.account.team_code) return res.status(403).json({ error: 'This team is outside your account.' });
 
-    if (!title || !teamCode || !createdBy || !subtasks || subtasks.length === 0) {
+    if (!title || !teamCode || !createdBy || !Array.isArray(subtasks) || subtasks.length === 0) {
       return res.status(400).json({ error: 'Missing required fields' });
     }
 
@@ -126,16 +145,17 @@ router.post('/create', async (req, res) => {
           assignedTo = subtask.assigned_to;
           progress = 'assigned';
         }
+        await requireApprovedAssignee(client, assignedTo, teamCode);
 
         await client.query(
-          'INSERT INTO subtasks (task_id, title, description, assigned_to, status, progress) VALUES ($1, $2, $3, $4, $5, $6)',
-          [taskId, subtask.title, subtask.description || null, assignedTo, status, progress]
+          'INSERT INTO subtasks (task_id, title, description, assigned_to, status, progress, task_type, required_skills) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+          [taskId, subtask.title, subtask.description || null, assignedTo, status, progress, label(subtask.task_type), skills(subtask.required_skills)]
         );
       }
 
       await client.query('COMMIT');
       
-      const completeTask = await getTaskWithSubtasks(taskId);
+      const completeTask = await getTaskWithSubtasks(taskId, client);
       
       res.json({ 
         message: 'Task created successfully', 
@@ -146,6 +166,7 @@ router.post('/create', async (req, res) => {
       throw error;
     }
   } catch (error) {
+    if (error instanceof PlanningInputError) return res.status(400).json({ error: error.message });
     console.error('Task creation error:', error);
     res.status(500).json({ error: 'Internal server error' });
   } finally {
@@ -262,6 +283,9 @@ router.get('/user/:userId/subtasks', async (req, res) => {
   let client;
   try {
     const { userId } = req.params;
+    if (!validId(userId) || (req.account.role !== 'leader' && Number(userId) !== req.account.id)) {
+      return res.status(403).json({ error: 'You cannot view this member’s assignments.' });
+    }
     client = await pool.connect();
 
     const result = await client.query(
@@ -271,14 +295,14 @@ router.get('/user/:userId/subtasks', async (req, res) => {
        JOIN tasks t ON s.task_id = t.id
        LEFT JOIN users u ON s.assigned_to = u.id
        LEFT JOIN users uc ON t.created_by = uc.id
-       WHERE s.assigned_to = $1
+       WHERE s.assigned_to = $1 AND t.team_code = $2
        ORDER BY 
          CASE s.progress 
            WHEN 'not_started' THEN 1 WHEN 'assigned' THEN 2 WHEN 'in_progress' THEN 3
            WHEN 'testing' THEN 4 WHEN 'completed' THEN 5 ELSE 6
          END,
          s.created_at DESC`,
-      [userId]
+      [userId, req.account.team_code]
     );
 
     res.json(result.rows);
@@ -295,7 +319,8 @@ router.put('/subtask/:subtaskId/take', async (req, res) => {
   let client;
   try {
     const { subtaskId } = req.params;
-    const { userId } = req.body;
+    const { id: userId, role } = req.account;
+    if (role !== 'member') return res.status(403).json({ error: 'Only members can claim subtasks.' });
 
     if (!userId) {
       return res.status(400).json({ error: 'User ID is required' });
@@ -331,7 +356,7 @@ router.put('/subtask/:subtaskId/take', async (req, res) => {
 
     await client.query('COMMIT');
     
-    const updatedSubtask = await getSubtaskWithDetails(subtaskId);
+    const updatedSubtask = await getSubtaskWithDetails(subtaskId, client);
 
     res.json({ 
       message: 'Subtask assigned to you successfully!', 
@@ -349,21 +374,25 @@ router.put('/subtask/:subtaskId/take', async (req, res) => {
 });
 
 // ===== LEADER ASSIGNS SPECIFIC SUBTASK TO MEMBER =====
-router.put('/subtask/:subtaskId/assign-to', async (req, res) => {
+router.put('/subtask/:subtaskId/assign-to', requireLeader, async (req, res) => {
   let client;
   try {
     const { subtaskId } = req.params;
-    const { userId, assignedBy } = req.body;
+    const { userId } = req.body;
 
-    if (!userId || !assignedBy) {
-      return res.status(400).json({ error: 'User ID and assignedBy are required' });
+    if (!userId) {
+      return res.status(400).json({ error: 'A member ID is required' });
     }
 
     client = await pool.connect();
 
+    await requireApprovedAssignee(client, userId, req.account.team_code);
     const result = await client.query(
       `UPDATE subtasks 
-       SET assigned_to = $1, status = $2, progress = $3, updated_at = NOW()
+       SET assigned_to = $1,
+           status = CASE WHEN assigned_to IS DISTINCT FROM $1::integer THEN $2 ELSE status END,
+           progress = CASE WHEN assigned_to IS DISTINCT FROM $1::integer THEN $3 ELSE progress END,
+           updated_at = NOW()
        WHERE id = $4 
        RETURNING *`,
       [userId, 'assigned', 'assigned', subtaskId]
@@ -373,13 +402,14 @@ router.put('/subtask/:subtaskId/assign-to', async (req, res) => {
       return res.status(404).json({ error: 'Subtask not found' });
     }
 
-    const updatedSubtask = await getSubtaskWithDetails(subtaskId);
+    const updatedSubtask = await getSubtaskWithDetails(subtaskId, client);
 
     res.json({ 
       message: 'Subtask assigned to member successfully', 
       subtask: updatedSubtask 
     });
   } catch (error) {
+    if (error instanceof PlanningInputError) return res.status(400).json({ error: error.message });
     console.error('Leader assign subtask error:', error);
     res.status(500).json({ error: 'Internal server error' });
   } finally {
@@ -392,7 +422,8 @@ router.put('/subtask/:subtaskId/progress', async (req, res) => {
   let client;
   try {
     const { subtaskId } = req.params;
-    const { progress, userId } = req.body;
+    const { progress } = req.body;
+    const { id: userId } = req.account;
 
     if (!progress || !userId) {
       return res.status(400).json({ error: 'Progress and user ID are required' });
@@ -441,7 +472,7 @@ router.put('/subtask/:subtaskId/progress', async (req, res) => {
       [progress, status, subtaskId]
     );
 
-    const updatedSubtask = await getSubtaskWithDetails(subtaskId);
+    const updatedSubtask = await getSubtaskWithDetails(subtaskId, client);
 
     res.json({ 
       message: 'Progress updated successfully', 
@@ -456,11 +487,11 @@ router.put('/subtask/:subtaskId/progress', async (req, res) => {
 });
 
 // ===== DELETE TASK =====
-router.delete('/:taskId', async (req, res) => {
+router.delete('/:taskId', requireLeader, async (req, res) => {
   let client;
   try {
     const { taskId } = req.params;
-    const { userId } = req.body;
+    const { id: userId } = req.account;
 
     if (!userId) {
       return res.status(400).json({ error: 'User ID is required' });
@@ -508,11 +539,12 @@ router.delete('/:taskId', async (req, res) => {
 });
 
 // ===== EDIT TASK =====
-router.put('/:taskId', async (req, res) => {
+router.put('/:taskId', requireLeader, async (req, res) => {
   let client;
   try {
     const { taskId } = req.params;
-    const { title, description, userId } = req.body;
+    const { title, description } = req.body;
+    const { id: userId } = req.account;
 
     if (!userId) {
       return res.status(400).json({ error: 'User ID is required' });
@@ -557,7 +589,7 @@ router.put('/:taskId', async (req, res) => {
       return res.status(404).json({ error: 'Task not found' });
     }
 
-    const updatedTask = await getTaskWithSubtasks(taskId);
+    const updatedTask = await getTaskWithSubtasks(taskId, client);
     
     res.json({ 
       message: 'Task updated successfully', 
@@ -572,11 +604,12 @@ router.put('/:taskId', async (req, res) => {
 });
 
 // ===== EDIT SUBTASK =====
-router.put('/subtask/:subtaskId', async (req, res) => {
+router.put('/subtask/:subtaskId', requireLeader, async (req, res) => {
   let client;
   try {
     const { subtaskId } = req.params;
-    const { title, description, assigned_to, userId } = req.body;
+    const { title, description, assigned_to, task_type, required_skills } = req.body;
+    const { id: userId } = req.account;
 
     if (!userId) {
       return res.status(400).json({ error: 'User ID is required' });
@@ -614,32 +647,37 @@ router.put('/subtask/:subtaskId', async (req, res) => {
       return res.status(403).json({ error: 'Not authorized to edit this subtask' });
     }
 
-    let status = 'available';
-    let progress = 'not_started';
-    if (assigned_to) {
-      status = 'assigned';
-      progress = 'assigned';
+    const assignee = assigned_to === undefined ? subtask.assigned_to : assigned_to || null;
+    if (Number(assignee) !== Number(subtask.assigned_to)) {
+      await requireApprovedAssignee(client, assignee, subtask.team_code);
     }
-
     const result = await client.query(
       `UPDATE subtasks 
-       SET title = $1, description = $2, assigned_to = $3, status = $4, progress = $5, updated_at = NOW()
+       SET title = $1, description = $2, assigned_to = $3,
+           status = CASE WHEN assigned_to IS NOT DISTINCT FROM $3::integer THEN status
+                         WHEN $3::integer IS NULL THEN 'available' ELSE 'assigned' END,
+           progress = CASE WHEN assigned_to IS NOT DISTINCT FROM $3::integer THEN progress
+                           WHEN $3::integer IS NULL THEN 'not_started' ELSE 'assigned' END,
+           task_type = CASE WHEN $7 THEN $4 ELSE task_type END,
+           required_skills = COALESCE($5, required_skills),
+           updated_at = NOW()
        WHERE id = $6 
        RETURNING *`,
-      [title, description, assigned_to, status, progress, subtaskId]
+      [title, description, assignee, label(task_type), required_skills === undefined ? null : skills(required_skills), subtaskId, task_type !== undefined]
     );
 
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Subtask not found' });
     }
 
-    const updatedSubtask = await getSubtaskWithDetails(subtaskId);
+    const updatedSubtask = await getSubtaskWithDetails(subtaskId, client);
     
     res.json({ 
       message: 'Subtask updated successfully', 
       subtask: updatedSubtask 
     });
   } catch (error) {
+    if (error instanceof PlanningInputError) return res.status(400).json({ error: error.message });
     console.error('Edit subtask error:', error);
     res.status(500).json({ error: 'Internal server error' });
   } finally {

@@ -1,5 +1,7 @@
 // backend/db.js
 const { Pool } = require('pg');
+const { readFile } = require('node:fs/promises');
+const path = require('node:path');
 require('dotenv').config();
 
 console.log('🔧 Database Configuration:');
@@ -15,10 +17,14 @@ const pool = new Pool({
   database: process.env.DB_NAME,
   password: process.env.DB_PASSWORD,
   port: process.env.DB_PORT,
-  ssl: {
-    rejectUnauthorized: false,
-    require: true
-  },
+  //chnaged here
+  // ssl: {
+  //   rejectUnauthorized: false,
+  //   require: true
+  // },
+
+
+  ssl: false,
   // Reduced pool size for Aiven limitations
   max: 10, // Reduced from 20
   idleTimeoutMillis: 30000,
@@ -83,6 +89,12 @@ const initDb = async () => {
     `);
 
     // Add missing columns to users table
+    await pool.query(`
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS google_subject TEXT,
+        ALTER COLUMN password DROP NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS users_google_subject_unique ON users (google_subject);
+    `);
     await safeAddColumn('users', 'status', 'VARCHAR(20) DEFAULT \'pending\'');
     await safeAddColumn('users', 'approved_by', 'INTEGER REFERENCES users(id)');
     await safeAddColumn('users', 'approved_at', 'TIMESTAMP');
@@ -156,6 +168,8 @@ const initDb = async () => {
 
     // Add missing columns to subtasks table
     await safeAddColumn('subtasks', 'updated_at', 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP');
+    await pool.query(await readFile(path.join(__dirname, 'migrations/team-planning.sql'), 'utf8'));
+    await pool.query(await readFile(path.join(__dirname, 'migrations/dashboard-activity.sql'), 'utf8'));
 
     // Add ON DELETE CASCADE to subtasks if not exists
     try {

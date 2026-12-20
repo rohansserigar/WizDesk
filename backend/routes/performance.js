@@ -1,7 +1,10 @@
 // backend/routes/performance.js
 const express = require('express');
 const { pool } = require('../db');
+const { requireSession, requireLeader, teamParam } = require('../middleware/session');
 const router = express.Router();
+router.use(requireSession, requireLeader);
+router.param('teamCode', teamParam);
 
 // Get performance data for all members of a team
 router.get('/team/:teamCode', async (req, res) => {

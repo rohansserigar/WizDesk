@@ -772,11 +772,12 @@
                 closeModal('logoutConfirmationModal');
             });
 
-            document.getElementById('confirmLogoutBtn').addEventListener('click', function() {
+            document.getElementById('confirmLogoutBtn').addEventListener('click', async function() {
                 if (autoRefreshInterval) {
                     clearInterval(autoRefreshInterval);
                 }
                 localStorage.removeItem('user');
+                await fetch('/api/planning/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
                 window.location.href = 'index.html';
             });
 
